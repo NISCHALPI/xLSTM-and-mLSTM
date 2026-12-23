@@ -1,56 +1,69 @@
-# Extended Long Short-Term Memory (xLSTM) Module
+# xLSTM: sLSTM and mLSTM in PyTorch
 
-This module provides implementations for mLSTM and sLSTM based on the concepts outlined in the referenced paper. The module contains two classes, sLSTMCell and mLSTMCell, which are defined in the xLSTM.py file. The sLSTMCell class mirrors the structure of a standard LSTM cell, akin to PyTorch's implementation. On the other hand, the mLSTMCell class is designed to operate as an mLSTM cell. Both classes offer a familiar interface resembling PyTorch's LSTM cell, featuring a forward method for conducting forward passes and an init_hidden method to initialize the hidden state. Furthermore, the mLSTM and sLSTM classes are constructed similarly to PyTorch's LSTM class. The mLSTM class integrates the mLSTMCell class as its cell component, while the sLSTM class incorporates the sLSTMCell class as its cell component.
+A compact, readable, single-file implementation of the two recurrent cells from [xLSTM: Extended Long Short-Term Memory](https://arxiv.org/abs/2405.04517) (Beck et al., 2024).
 
-**Paper Reference:** [xLSTM: Extended Long Short-Term Memory](https://arxiv.org/abs/2405.04517)
+| Class | What it is |
+|---|---|
+| `sLSTMCell`, `sLSTM` | Scalar memory with an exponential input gate and a normalizer state |
+| `mLSTMCell`, `mLSTM` | Matrix memory addressed by queries and keys |
 
+Both cells use the paper's log-space stabilization, and tests check them against the unstabilized equations.
+
+This implements the cells only. It does not include the paper's residual blocks, multiple heads or the parallel form of mLSTM, so it is meant for study and small experiments.
+
+## Installation
+
+Copy `xLSTM.py` into your project. It needs only PyTorch.
+
+```bash
+pip install torch
+```
 
 ## Usage
 
-### Importing the Module
-
 ```python
 import torch
-from xLSTM_module import sLSTMCell, mLSTMCell
+from xLSTM import mLSTM, sLSTM
+
+x = torch.randn(8, 50, 10)  # (batch, sequence, features)
+
+for model in (sLSTM, mLSTM):
+    net = model(input_size=10, hidden_size=20, num_layers=2, batch_first=True)
+    output, states = net(x)
+    print(output.shape)  # torch.Size([8, 50, 20])
 ```
 
-### Initializing the sLSTMCell Model
+`states` holds four tensors, stacked over layers and time as `(num_layers, sequence, batch, ...)`:
+
+- `sLSTM`: hidden state, cell state, normalizer, stabilizer
+- `mLSTM`: hidden state, matrix memory, normalizer, stabilizer
+
+One step at a time:
 
 ```python
-input_size = 10
-hidden_size = 20
-cell = sLSTMCell(input_size, hidden_size)
+from xLSTM import sLSTMCell
+
+cell = sLSTMCell(input_size=10, hidden_size=20)
+state = cell.init_hidden(batch_size=8)
+for x_t in torch.randn(50, 8, 10):
+    h, state = cell(x_t, state)
 ```
 
-### Initializing the mLSTMCell Model
+mLSTM memory is a `hidden_size × hidden_size` matrix per sample, so memory use grows quadratically with `hidden_size`.
 
-```python
-input_size = 10
-hidden_size = 20
-cell = mLSTMCell(input_size, hidden_size)
+## Tests
+
+```bash
+pip install pytest
+pytest
 ```
 
-### Forward Pass
+## Changes to earlier behaviour
 
-Both `sLSTMCell` and `mLSTMCell` have a `forward` method that performs a forward pass.
+- The mLSTM input and forget gates are now scalars, as in the paper, so checkpoints saved with the old `mLSTM` do not load.
+- `sLSTM` now returns each state in its correct position.
+- With `batch_first=True`, the output is batch-first too.
 
-```python
-# Example usage for sLSTMCell
-x = torch.randn(5, 10)  # input tensor
-internal_state = cell.init_hidden(5)  # initialize hidden state tuple
-output, new_internal_state = cell(x, internal_state)
-```
+## License
 
-### Initializing Hidden State
-
-You can initialize the hidden state of the model using the `init_hidden` method.
-
-```python
-batch_size = 5
-hidden_state = cell.init_hidden(batch_size)
-```
-
-## References
-
-- [xLSTM: Extended Long Short-Term Memory](https://arxiv.org/abs/2405.04517)
-
+MIT. See [LICENSE](LICENSE).

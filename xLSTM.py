@@ -18,6 +18,8 @@ References:
     "xLSTM: Extended Long Short-Term Memory" - https://arxiv.org/abs/2405.04517
 """
 
+import math
+
 import torch
 import torch.nn as nn
 from typing import Tuple, Optional, List
@@ -91,21 +93,21 @@ class sLSTMCell(nn.Module):
 
         # Calculate the activation of the states
         z_t = torch.tanh(z_tilda)  # (batch_size, hidden_size)
-        # Exponential activation of the input gate
-        i_t = torch.exp(i_tilda)  # (batch_size, hidden_size)
-        # Exponential activation of the forget gate
+        # Sigmoid activation of the forget gate
         f_t = torch.sigmoid(f_tilda)  # (batch_size, hidden_size)
 
         # Sigmoid activation of the output gate
-        o_t = torch.sigmoid(o_tilda)  # (batch_size, input_size)
+        o_t = torch.sigmoid(o_tilda)  # (batch_size, hidden_size)
         # Calculate the stabilization state
-        m_t = torch.max(torch.log(f_t) + m, torch.log(i_t))  # (batch_size, hidden_size)
-        # Calculate the input stabilization state
+        log_f = nn.functional.logsigmoid(f_tilda)
+        m_t = torch.max(log_f + m, i_tilda)  # (batch_size, hidden_size)
+        # Stabilize both gates, so that the common scale cancels in c_t / n_t
         i_prime = torch.exp(i_tilda - m_t)  # (batch_size, hidden_size)
+        f_prime = torch.exp(log_f + m - m_t)  # (batch_size, hidden_size)
 
         # Calculate the new internal states
-        c_t = f_t * c + i_prime * z_t  # (batch_size, hidden_size)
-        n_t = f_t * n + i_prime  # (batch_size, hidden_size)
+        c_t = f_prime * c + i_prime * z_t  # (batch_size, hidden_size)
+        n_t = f_prime * n + i_prime  # (batch_size, hidden_size)
 
         # Calculate the stabilized hidden state
         h_tilda = c_t / n_t  # (batch_size, hidden_size)
@@ -207,8 +209,10 @@ class sLSTM(nn.Module):
             hidden_states (list, optional): List of hidden states for each layer of the model. If None, hidden states are initialized to zero.
 
         Returns:
-            torch.Tensor: Output tensor of shape (batch_size, hidden_size)
-            tuple: Tuple containing the hidden states at each layer and each time step.
+            torch.Tensor: Last layer's hidden states, of shape (seq_len, batch_size, hidden_size),
+                          or (batch_size, seq_len, hidden_size) if batch_first is True.
+            tuple: The states at every layer and time step, each stacked as
+                   (num_layers, seq_len, batch_size, ...).
         """
         # Permute the input tensor if batch_first is True
         if self.batch_first:
@@ -228,6 +232,9 @@ class sLSTM(nn.Module):
                     f"Expected hidden states of batch size {x.size(1)}, but got {hidden_states[0][0].size(0)}"
                 )
 
+        # Do not overwrite the list the caller passed in
+        hidden_states = list(hidden_states)
+
         H, C, N, M = [], [], [], []
 
         for layer, cell in enumerate(self.cells):
@@ -239,9 +246,9 @@ class sLSTM(nn.Module):
                     else cell(H[layer - 1][t], hidden_states[layer])
                 )
                 lh.append(h_t)
-                lc.append(hidden_states[layer][0])
-                ln.append(hidden_states[layer][1])
-                lm.append(hidden_states[layer][2])
+                lc.append(hidden_states[layer][1])
+                ln.append(hidden_states[layer][2])
+                lm.append(hidden_states[layer][3])
 
             H.append(torch.stack(lh, dim=0))
             C.append(torch.stack(lc, dim=0))
@@ -253,7 +260,9 @@ class sLSTM(nn.Module):
         N = torch.stack(N, dim=0)
         M = torch.stack(M, dim=0)
 
-        return H[-1], (H, C, N, M)
+        output = H[-1].permute(1, 0, 2) if self.batch_first else H[-1]
+
+        return output, (H, C, N, M)
 
     def init_hidden(
         self, batch_size: int, **kwargs
@@ -303,11 +312,11 @@ class mLSTMCell(nn.Module):
 
         # Initialize weights and biases
         self.W_i = nn.Parameter(
-            nn.init.xavier_uniform_(torch.zeros(input_size, hidden_size)),
+            nn.init.xavier_uniform_(torch.zeros(input_size, 1)),
             requires_grad=True,
         )
         self.W_f = nn.Parameter(
-            nn.init.xavier_uniform_(torch.zeros(input_size, hidden_size)),
+            nn.init.xavier_uniform_(torch.zeros(input_size, 1)),
             requires_grad=True,
         )
         self.W_o = nn.Parameter(
@@ -328,8 +337,8 @@ class mLSTMCell(nn.Module):
         )
 
         if self.bias:
-            self.B_i = nn.Parameter(torch.zeros(hidden_size), requires_grad=True)
-            self.B_f = nn.Parameter(torch.zeros(hidden_size), requires_grad=True)
+            self.B_i = nn.Parameter(torch.zeros(1), requires_grad=True)
+            self.B_f = nn.Parameter(torch.zeros(1), requires_grad=True)
             self.B_o = nn.Parameter(torch.zeros(hidden_size), requires_grad=True)
             self.B_q = nn.Parameter(torch.zeros(hidden_size), requires_grad=True)
             self.B_k = nn.Parameter(torch.zeros(hidden_size), requires_grad=True)
@@ -374,10 +383,10 @@ class mLSTMCell(nn.Module):
             else torch.matmul(x, self.W_q)
         )
         k_t = (
-            torch.matmul(x, self.W_k) / torch.sqrt(torch.tensor(self.hidden_size))
+            torch.matmul(x, self.W_k) / math.sqrt(self.hidden_size)
             + self.B_k
             if self.bias
-            else torch.matmul(x, self.W_k) / torch.sqrt(torch.tensor(self.hidden_size))
+            else torch.matmul(x, self.W_k) / math.sqrt(self.hidden_size)
         )
         v_t = (
             torch.matmul(x, self.W_v) + self.B_v
@@ -386,23 +395,25 @@ class mLSTMCell(nn.Module):
         )
 
         # Exponential activation of the input gate
-        i_t = torch.exp(i_tilda)
-        f_t = torch.sigmoid(f_tilda)
         o_t = torch.sigmoid(o_tilda)
 
-        # Stabilization state
-        m_t = torch.max(torch.log(f_t) + m, torch.log(i_t))
+        # Stabilization state. The gates are scalars, shape (batch_size, 1).
+        log_f = nn.functional.logsigmoid(f_tilda)
+        m_t = torch.max(log_f + m, i_tilda)
         i_prime = torch.exp(i_tilda - m_t)
+        f_prime = torch.exp(log_f + m - m_t)
 
-        # Covarieance matrix and normalization state
-        C_t = f_t.unsqueeze(-1) * C + i_prime.unsqueeze(-1) * torch.einsum(
+        # Covariance matrix and normalization state
+        C_t = f_prime.unsqueeze(-1) * C + i_prime.unsqueeze(-1) * torch.einsum(
             "bi, bk -> bik", v_t, k_t
         )
-        n_t = f_t * n + i_prime * k_t
+        n_t = f_prime * n + i_prime * k_t
 
-        normalize_inner = torch.diagonal(torch.matmul(n_t, q_t.T))
+        normalize_inner = (n_t * q_t).sum(dim=-1)
+        # The paper bounds the unstabilized divisor below by 1. C_t and n_t are
+        # scaled by exp(-m_t), so the bound is scaled by the same factor.
         divisor = torch.max(
-            torch.abs(normalize_inner), torch.ones_like(normalize_inner)
+            torch.abs(normalize_inner), torch.exp(-m_t).squeeze(-1)
         )
         h_tilda = torch.einsum("bkj,bj -> bk", C_t, q_t) / divisor.view(-1, 1)
         h_t = o_t * h_tilda
@@ -423,7 +434,7 @@ class mLSTMCell(nn.Module):
         return (
             torch.zeros(batch_size, self.hidden_size, self.hidden_size, **kwargs),
             torch.zeros(batch_size, self.hidden_size, **kwargs),
-            torch.zeros(batch_size, self.hidden_size, **kwargs),
+            torch.zeros(batch_size, 1, **kwargs),
         )
 
 
@@ -437,7 +448,7 @@ class mLSTM(nn.Module):
         bias (bool): Indicates whether bias is included in the calculations.
 
     Methods:
-        forward(x, hidden_states): Performs a forward pass of the sLSTM model.
+        forward(x, hidden_states): Performs a forward pass of the mLSTM model.
         init_hidden(batch_size): Initializes the hidden state of the model.
 
     References:
@@ -454,7 +465,7 @@ class mLSTM(nn.Module):
         batch_first: bool = False,
     ) -> None:
         """
-        Initializes the sLSTM.
+        Initializes the mLSTM.
 
         Args:
             input_size (int): The size of the input features.
@@ -483,7 +494,7 @@ class mLSTM(nn.Module):
         hidden_states: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """
-        Performs a forward pass of the sLSTM.
+        Performs a forward pass of the mLSTM.
 
         Args:
             x (torch.Tensor): Input tensor of shape (seq_len, batch_size, input_size) if batch_first is False,
@@ -491,8 +502,10 @@ class mLSTM(nn.Module):
             hidden_states (list, optional): List of hidden states for each layer of the model. If None, hidden states are initialized to zero.
 
         Returns:
-            torch.Tensor: Output tensor of shape (batch_size, hidden_size)
-            tuple: Tuple containing the hidden states at each layer and each time step.
+            torch.Tensor: Last layer's hidden states, of shape (seq_len, batch_size, hidden_size),
+                          or (batch_size, seq_len, hidden_size) if batch_first is True.
+            tuple: The states at every layer and time step, each stacked as
+                   (num_layers, seq_len, batch_size, ...).
         """
         # Permute the input tensor if batch_first is True
         if self.batch_first:
@@ -510,6 +523,9 @@ class mLSTM(nn.Module):
                 raise ValueError(
                     f"Expected hidden states of batch size {x.size(1)}, but got {hidden_states[0][0].size(0)}"
                 )
+
+        # Do not overwrite the list the caller passed in
+        hidden_states = list(hidden_states)
 
         H, C, N, M = [], [], [], []
 
@@ -536,7 +552,9 @@ class mLSTM(nn.Module):
         N = torch.stack(N, dim=0)
         M = torch.stack(M, dim=0)
 
-        return H[-1], (H, C, N, M)
+        output = H[-1].permute(1, 0, 2) if self.batch_first else H[-1]
+
+        return output, (H, C, N, M)
 
     def init_hidden(
         self, batch_size: int, **kwargs
